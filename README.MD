@@ -2,12 +2,12 @@
   <img src=".github/LilyGo_logo.png" alt="LilyGo logo" width="100"/>
 </div>
 
+<h1 align = "center">🌟T-GlassV3🌟</h1>
+
 <div align="center">
   <img src=".github/H715-02-product-02.png" alt="T-Glass V3 product view" width="48%"/>
   <img src=".github/H715-02-product-10.png" alt="T-Glass V3 worn view" width="48%"/>
 </div>
-
-<h1 align = "center">🌟T-GlassV3🌟</h1>
 
 ## Product
 
