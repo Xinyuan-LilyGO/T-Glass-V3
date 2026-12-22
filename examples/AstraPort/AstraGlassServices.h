@@ -5,9 +5,10 @@
 #include <string>
 
 #include <LilyGo_GlassV3.h>
-#include <RadioLib.h>
 #include <WiFi.h>
+#include <hal/Arduino/ArduinoHal.h>
 
+#include "AstraGlassLink.h"
 #include "AstraGestureControl.h"
 #include "AstraStatusBar.h"
 #include "AstraPortSurface.h"
@@ -21,19 +22,19 @@
 #include "hal/AstraGlassHal.h"
 
 #ifndef WIFI_SSID
-#define WIFI_SSID "YOUR_WIFI_SSID"
+#define WIFI_SSID "xinyuandianzi"
 #endif
 
 #ifndef WIFI_PASSWORD
-#define WIFI_PASSWORD "YOUR_WIFI_PASSWORD"
+#define WIFI_PASSWORD "AA15994823428"
 #endif
 
 #ifndef WIFI_SSID2
-#define WIFI_SSID2 "YOUR_WIFI_SSID_2"
+#define WIFI_SSID2  "xinyuandianzi"
 #endif
 
 #ifndef WIFI_PASSWORD2
-#define WIFI_PASSWORD2 "YOUR_WIFI_PASSWORD_2"
+#define WIFI_PASSWORD2 "AA15994823428"
 #endif
 
 #ifndef ASTRA_WIFI_SSID
@@ -68,6 +69,8 @@ public:
     void renderGesture3D();
     void renderMicrophone();
     void renderInputTest();
+    bool loRaReady() const;
+    void renderLoRaUnavailable();
     void renderLoRaTransmit();
     void renderLoRaReceive();
     void renderLoRaParameters();
@@ -127,8 +130,18 @@ public:
     void renderScreenTest();
     bool screenTestActive() const;
     bool gesture3DDisplayActive() const;
+    void enterGlassControl();
+    void exitGlassControl();
+    void renderGlassControl();
+    bool glassControlClick(unsigned char keyIndex);
+    const char *forgetGlassPairing();
+    void cancelGlassForget();
 
 private:
+    void initLoRa();
+    bool detectLoRaChip() const;
+    astra_language::TextId loRaStatus() const;
+
     struct LoRaSettings {
         float frequency = 868.0f;
         float bandwidth = 125.0f;
@@ -139,14 +152,15 @@ private:
         std::uint16_t preambleLength = 15;
     };
 
+    static AstraGlassServices *activeRadioService_;
     static void radioEventThunk();
-
-    void loadPreferences();
-    void savePreferences();
-    bool configureRadio();
+    int configureRadio();
     void startLoRaTransmitPacket();
     void pollLoRaTransmit();
     void pollLoRaReceive();
+
+    void loadPreferences();
+    void savePreferences();
     void updateAudioLevels();
     void updateRtttl();
     void updateBattery();
@@ -170,12 +184,22 @@ private:
     AstraCameraPipeline cameraPipeline_;
     AstraCameraWebServer cameraWebServer_;
     AstraGesture3D gesture3D_;
+    AstraGlassLink glassLink_;
+    bool glassPageActive_ = false;
+    bool glassRadioHeld_ = false;
+    bool glassForgetPending_ = false;
+    std::uint32_t glassForgetAt_ = 0;
+    esp_err_t glassLinkError_ = ESP_OK;
     radio_demo::RadioDemoPlayer radioPlayer_;
-    Module *radioModule_;
-    SX1262 radio_;
+    enum class LoRaAvailability { NotConnected, InitFailed, Ready };
+    LoRaAvailability loRaAvailability_ = LoRaAvailability::NotConnected;
+
+    // SPI 由屏幕驱动管理；探测失败时不能关闭共享总线。
+    ArduinoHal radioHal_{SPI};
+    Module radioModule_{&radioHal_, LORA_CS, LORA_IRQ, LORA_RST, LORA_BUSY};
+    SX1262 radio_{&radioModule_};
     LoRaSettings loraSettings_;
 
-    bool radioReady_ = false;
     bool transmitActive_ = false;
     bool transmitInFlight_ = false;
     bool receiveActive_ = false;
@@ -213,6 +237,7 @@ private:
     bool languageChinese_ = true;
     bool languageEnglish_ = false;
     bool wifiConfigured_ = false;
+    bool wifiConnectedLogged_ = false;
     std::uint8_t wifiNetworkIndex_ = 0;
     bool gesturePageActive_ = false;
     bool gestureControlPageActive_ = false;
@@ -226,6 +251,4 @@ private:
     bool bootPressTracking_ = false;
     bool bootForceShutdownTriggered_ = false;
     const char *pendingShutdownNotice_ = nullptr;
-
-    static AstraGlassServices *activeRadioService_;
 };

@@ -21,6 +21,11 @@ public:
                        std::size_t capacity,
                        astra_camera::FrameInfo &info,
                        TickType_t timeout = pdMS_TO_TICKS(100));
+    // RGB 推理只使用新鲜采集帧，最多归还三张积压帧；timeout 是互斥锁等待时间。
+    bool copyRgbFrame(std::uint8_t *destination,
+                      std::size_t capacity,
+                      astra_camera::FrameInfo &info,
+                      TickType_t timeout = pdMS_TO_TICKS(100));
 
 private:
     bool cameraReady_ = false;

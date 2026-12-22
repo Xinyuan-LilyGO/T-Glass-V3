@@ -76,12 +76,41 @@ public:
 
     bool SetRate(int sampleRate) override {
         const bool i2sConfigured = AudioOutputI2S::SetRate(sampleRate);
-        if (owner_ == nullptr) return i2sConfigured;
-        return i2sConfigured && owner_->setAudioSampleRate(sampleRate);
+        if (!i2sConfigured) return false;
+
+        pendingSampleRate_ = sampleRate;
+        // AudioGeneratorRTTTL (and some other generators) calls SetRate before
+        // begin().  The ES8311 must not be reconfigured until I2S has started;
+        // otherwise the first playback can configure the codec while its MCLK
+        // is still absent and produce no audible output.
+        if (!outputStarted_ || owner_ == nullptr) return true;
+        return owner_->setAudioSampleRate(sampleRate);
+    }
+
+    bool begin() override {
+        const bool started = AudioOutputI2S::begin();
+        if (!started) return false;
+
+        outputStarted_ = true;
+        if (owner_ == nullptr || owner_->setAudioSampleRate(pendingSampleRate_)) {
+            return true;
+        }
+
+        AudioOutputI2S::stop();
+        outputStarted_ = false;
+        return false;
+    }
+
+    bool stop() override {
+        const bool stopped = AudioOutputI2S::stop();
+        outputStarted_ = false;
+        return stopped;
     }
 
 private:
     LilyGo_Glass *owner_;
+    int pendingSampleRate_ = 44100;
+    bool outputStarted_ = false;
 };
 
 }  // namespace
@@ -248,20 +277,32 @@ bool LilyGo_Glass::initCamera()
 
 void LilyGo_Glass::tone()
 {
-    if (!_es8311_detected) {
-        log_e("es8311 not detected!");
+    if (!_es8311_detected || audioOut == nullptr || i2sRtttl == nullptr ||
+        rtttlFile == nullptr) {
+        log_e("speaker test unavailable: ES8311 audio path is not initialized");
         return;
     }
 
-    rtttlFile->open(tone_rtttl, strlen(tone_rtttl));
-    i2sRtttl->begin(rtttlFile, audioOut);
-    while (1) {
-        if (i2sRtttl->isRunning()) {
-            if (!i2sRtttl->loop()) {
-                i2sRtttl->stop();
-                break;
-            }
-        } else {
+    if (i2sRtttl->isRunning()) {
+        i2sRtttl->stop();
+    }
+    if (!rtttlFile->open(tone_rtttl, strlen(tone_rtttl))) {
+        log_e("speaker test failed: unable to open RTTTL source");
+        return;
+    }
+    // Keep the short UI tone at the rate used when ES8311 is initialized.
+    // RTTTL defaults to 22050 Hz, which would force a codec reconfiguration
+    // on the first click even though the I2S path is already warmed up.
+    i2sRtttl->SetRate(44100);
+    if (!i2sRtttl->begin(rtttlFile, audioOut)) {
+        rtttlFile->close();
+        log_e("speaker test failed: unable to start I2S output");
+        return;
+    }
+
+    while (i2sRtttl->isRunning()) {
+        if (!i2sRtttl->loop()) {
+            i2sRtttl->stop();
             break;
         }
     }
@@ -378,10 +419,12 @@ void LilyGo_Glass::deinitI2S()
 
 bool LilyGo_Glass::begin(bool initializeCamera)
 {
+#if TGLASS_HAS_LORA
     pinMode(LORA_RST, OUTPUT);
     digitalWrite(LORA_RST, HIGH);
     pinMode(LORA_CS, OUTPUT);
     digitalWrite(LORA_CS, HIGH);
+#endif
 
     // Initialize display
     initBUS();
@@ -469,6 +512,7 @@ bool LilyGo_Glass::begin(bool initializeCamera)
 
         rtttlFile = new AudioFileSourcePROGMEM(rudolph, strlen(rudolph));
         i2sRtttl = new AudioGeneratorRTTTL();
+#ifndef ASTRA_DISABLE_POWER_ON_SOUND
         i2sRtttl->begin(rtttlFile, audioOut);
 
         while (1) {
@@ -481,6 +525,21 @@ bool LilyGo_Glass::begin(bool initializeCamera)
                 break;
             }
         }
+#else
+        // Astra disables the boot chime, but the first menu action still needs
+        // the ES8311/I2S path to be fully started.  Starting the silent I2S
+        // stream here avoids making the first user-visible tone also pay the
+        // codec, MCLK and DMA startup cost.
+        if (!audioOut->begin()) {
+            log_e("Audio output warm-up failed");
+        } else {
+            // begin() installs the driver, but no clocks are emitted until
+            // samples enter DMA.  Prime the DMA with silence so the codec and
+            // amplifier are already running before the first audible tone.
+            audioOut->flush();
+            delay(10);
+        }
+#endif
     }
 
     if (_es7210_detected) {
@@ -847,10 +906,12 @@ void LilyGo_Glass::sleep()
         I2S_SDOUT,
         I2S_SDIN,
 
+#if TGLASS_HAS_LORA
         LORA_CS,
         LORA_RST,
         LORA_BUSY,
         LORA_IRQ,
+#endif
     };
 
     for (auto pin : pins) {

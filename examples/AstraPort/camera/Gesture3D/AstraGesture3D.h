@@ -33,6 +33,8 @@ public:
     bool isAvailable() const;
     AstraGestureDigit currentDigit() const;
     bool takeNewDigit(AstraGestureDigit &digit);
+    /* 原始识别观察用于运动新鲜度，独立于菜单防抖；包含 None。 */
+    bool takeObservation(AstraGestureDigit &digit,std::uint32_t &at);
 
 private:
     struct GestureEvent {
@@ -44,18 +46,22 @@ private:
     static void taskEntry(void *context);
     void run();
     void releaseBuffers();
+    void publishObservation(const char *category,float score,std::uint32_t capturedAt);
 
     AstraCameraPipeline &camera_;
     AstraGesture3DRenderer renderer_;
     QueueHandle_t eventQueue_ = nullptr;
+    QueueHandle_t observationQueue_ = nullptr;
     SemaphoreHandle_t stopped_ = nullptr;
     TaskHandle_t task_ = nullptr;
-    std::uint8_t *jpegBuffer_ = nullptr;
     std::uint8_t *rgbBuffer_ = nullptr;
     volatile bool stopRequested_ = false;
     bool active_ = false;
     bool available_ = false;
     astra_gesture::Digit currentDigit_ = astra_gesture::Digit::None;
     bool digitPending_ = false;
+    bool observationPending_ = false;
+    AstraGestureDigit observationDigit_ = astra_gesture::Digit::None;
+    std::uint32_t observationAt_ = 0;
     astra_gesture::Debouncer debouncer_{200};
 };

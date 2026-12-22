@@ -11,3 +11,8 @@ build
 test
 filter
 tests
+!/tests/
+/tests/*
+!/tests/test_glasslink_contract.py
+!/tests/astra_glass_gesture_test.cpp
+!/tests/astra_camera_freshness_test.cpp

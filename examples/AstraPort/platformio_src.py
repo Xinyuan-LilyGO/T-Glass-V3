@@ -86,6 +86,9 @@ def _configure_astra_build():
     # prevents a CameraWebServer build from inheriting the model/linker setup.
     env.Append(
         CPPDEFINES=[
+            "ASTRA_DISABLE_POWER_ON_SOUND=1",
+            # 图传接口发送 JPEG；手势识别会在 copyRgbFrame() 中转换为 RGB888。
+            "ASTRA_CAMERA_USE_JPEG=1",
             "ASTRA_CAMERA_USE_GC0308=1",
             "CONFIG_PIX_CVT_RGB888_TO_RGB888_SUPPORT=1",
             "CONFIG_DEFAULT_HAND_DETECT_MODEL=0",
@@ -137,6 +140,13 @@ def _configure_astra_build():
         PROJECTSRC_DIR="$PROJECT_SRC_DIR",
     )
     env.Append(CPPPATH=[radio_demo_src])
+    petlink_src = os.path.join(project_dir, "libraries", "PetLink", "src")
+    env.Append(CPPPATH=[petlink_src])
+    env.BuildSources(
+        os.path.join(env.subst("$BUILD_DIR"), "petlink"),
+        petlink_src,
+        ["+<PetLink.cpp>"],
+    )
     _build_shared_sources()
 
     compile_finalize = os.path.join(

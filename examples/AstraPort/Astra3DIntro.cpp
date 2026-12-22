@@ -15,6 +15,7 @@ namespace {
 
 constexpr uint16_t kScreenWidth = 126;
 constexpr uint16_t kScreenHeight = 126;
+constexpr uint16_t kPanelHeight = 294;
 constexpr uint16_t kDisplayOffsetY = 168;
 constexpr uint32_t kPixelCount =
     static_cast<uint32_t>(kScreenWidth) * static_cast<uint32_t>(kScreenHeight);
@@ -290,12 +291,39 @@ void flushFrame(LilyGo_Glass &glass, uint16_t *frameBuffer)
     glass.pushColors(frameBuffer, kPixelCount);
 }
 
+void clearPanelRam(LilyGo_Glass &glass)
+{
+    constexpr size_t kPanelPixelCount =
+        static_cast<size_t>(kScreenWidth) * kPanelHeight;
+    constexpr size_t kChunkPixelCount = 126 * 8;
+    uint16_t *chunk = static_cast<uint16_t *>(ps_malloc(
+        kChunkPixelCount * sizeof(uint16_t)));
+    if (chunk == nullptr) {
+        chunk = static_cast<uint16_t *>(malloc(kChunkPixelCount * sizeof(uint16_t)));
+    }
+    if (chunk == nullptr) {
+        return;
+    }
+
+    std::fill(chunk, chunk + kChunkPixelCount, kColorBackground);
+    glass.setAddrWindow(0, 0, kScreenWidth, kPanelHeight);
+    size_t remaining = kPanelPixelCount;
+    while (remaining > 0) {
+        const size_t count = std::min(remaining, kChunkPixelCount);
+        glass.pushColors(chunk, static_cast<uint32_t>(count));
+        remaining -= count;
+    }
+    free(chunk);
+}
+
 } // namespace
 
 namespace astra {
 
 void run3DIntro(LilyGo_Glass &glass)
 {
+    clearPanelRam(glass);
+
     uint16_t *frameBuffer = nullptr;
     uint16_t *depthBuffer = nullptr;
     if (!allocateBuffers(frameBuffer, depthBuffer)) {
@@ -344,6 +372,7 @@ void run3DIntro(LilyGo_Glass &glass)
 
     std::fill(frameBuffer, frameBuffer + kPixelCount, kColorBackground);
     flushFrame(glass, frameBuffer);
+    clearPanelRam(glass);
     delete logo;
     free(frameBuffer);
     free(depthBuffer);

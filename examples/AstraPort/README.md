@@ -1,5 +1,15 @@
 # Factory_Astra
 
+## GlassLink 眼镜手势控制
+
+新增「游戏 → 小车手势控制」，通过 ESP-NOW 连接 T-Bao-S31。手势 1/2/3/4 分别前进/后退/左转/右转，5 单次定时转圈。两端核对配对码后，小车先允许控制，眼镜再短按 TOUCH 开始。BOOT/TOUCH 按下请求停止，长 BOOT 退出。
+
+**重要：小车手势控制需要眼镜端和小车端同时烧录匹配的固件。** 除了烧录 T-Glass 眼镜固件，还必须在小车端编译并烧录 [T-Bao-S31_Pro-main](https://github.com/Xinyuan-LilyGO/T-Bao-S31/tree/master/examples/T-Bao-S31_Pro-main) 中的固件；只烧录眼镜端无法使用小车控制功能。两端完成烧录后再进行配对。
+
+手势推理使用共享相机管线直接转换 RGB，兼容当前 RGB565 采集和 JPEG 采集，不再分配 96 KB JPEG 中间缓冲；旧画面不能用于续租运动。下文的历史 JPEG 图传说明不代表此功能必须使用 JPEG。
+
+**源码已接入，尚未构建固件或上板验证。** 配对、解绑、动作限制与测试说明见 [GLASSLINK.md](GLASSLINK.md)。
+
 ## English
 
 ### 1. Project highlights
@@ -91,6 +101,8 @@ WiFi and gesture switches are under **Device -> Settings**:
 
 ### 6. 3D Gesture and Gesture Control
 
+**Car-side firmware is required for Gesture Control.** In addition to flashing the T-Glass firmware, compile and flash the matching car firmware from [T-Bao-S31_Pro-main](https://github.com/Xinyuan-LilyGO/T-Bao-S31/tree/master/examples/T-Bao-S31_Pro-main). Flashing only the glasses firmware does not enable car control; flash both devices before pairing them.
+
 1. Open **Device -> Settings -> Gesture Recognition** and enable it.
 2. Open **Camera -> 3D Gesture**.
 3. The page initially shows “Show gesture 1-5”. After recognition, it shows only the corresponding 3D digit without overlapping recognition text.
@@ -133,7 +145,9 @@ If WiFi is not connected, the stream page shows the connection state and configu
 
 ### 8. LoRa
 
-Open **LoRa -> Continuous Transmit** to send:
+`T-Glass` checks for the optional SX1262 at firmware startup. When detected, LoRa transmit and receive features are enabled; when absent, the UI shows “LoRa: not connected”. No build-environment switch is required.
+
+With the module detected, open **LoRa -> Continuous Transmit** to send:
 
 ~~~text
 Hello 1
@@ -214,12 +228,7 @@ examples/AstraPort/
 └── platformio_src.py       Factory_Astra build source configuration
 ~~~
 
-The default PlatformIO source is `examples/AstraPort` and the default environment is `T-Glass`. To build the other AstraPort environment, select `Factory_Astra` explicitly:
-
-```powershell
-pio run -e T-Glass
-pio run -e Factory_Astra
-```
+The default PlatformIO environment is `T-Glass`, and the default source directory is `examples/AstraPort`. Running `pio run`, or clicking Build/Upload in PlatformIO IDE, builds the AstraPort firmware; LoRa availability is decided at startup by hardware detection. The `Factory_Astra` environment is retained for compatibility and normally does not need to be selected.
 
 ## Factory_Astra and ESP-DL
 
@@ -395,6 +404,8 @@ WiFi 和手势识别开关路径为 **设备 -> 设置**：
 
 ### 6. 3D 手势识别和手势控制
 
+**手势控制小车必须同时烧录小车端固件。** 除了烧录 T-Glass 眼镜固件，还要在小车端编译并烧录匹配的 [T-Bao-S31_Pro-main](https://github.com/Xinyuan-LilyGO/T-Bao-S31/tree/master/examples/T-Bao-S31_Pro-main) 固件。只烧录眼镜端不能启用小车控制功能，请先完成两端烧录，再进行配对。
+
 1. 进入 **设备 -> 设置 -> 手势识别**，选择开启。
 2. 进入 **相机 -> 3D 手势识别**。
 3. 刚进入页面时会显示“请显示手势 1-5”；识别成功后只显示对应的 3D 数字，不叠加识别文字。
@@ -437,7 +448,9 @@ MJPEG 推流：  http://<设备IP>:81/stream
 
 ### 8. LoRa
 
-进入 **LoRa -> 连续发送** 后，设备会按以下格式连续发送：
+`T-Glass` 会在固件启动时自动检测可选的 SX1262 模块：检测到就启用 LoRa 收发功能，检测不到就显示「LoRa: 暂未接入」，不需要切换编译环境。
+
+检测到模块后，进入 **LoRa -> 连续发送**，设备会按以下格式连续发送：
 
 ~~~text
 Hello 1
@@ -518,12 +531,7 @@ examples/AstraPort/
 └── platformio_src.py       Factory_Astra 编译源文件配置
 ~~~
 
-默认的 PlatformIO 源码目录为 `examples/AstraPort`，默认环境为 `T-Glass`。如需构建另一个 AstraPort 环境，请明确选择 `Factory_Astra`：
-
-```powershell
-pio run -e T-Glass
-pio run -e Factory_Astra
-```
+平台默认环境为 `T-Glass`，默认源码目录为 `examples/AstraPort`。因此直接执行 `pio run`，或在 PlatformIO IDE 中直接点击 Build/Upload，编译的就是 AstraPort 固件；LoRa 是否可用由设备启动时自动检测决定。`Factory_Astra` 环境仅为兼容旧流程而保留，通常不需要选择。
 
 ## Factory_Astra 与 ESP-DL
 

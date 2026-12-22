@@ -95,6 +95,15 @@ private:
     void *context_ = nullptr;
 };
 
+void renderGlassControl(void *context) { static_cast<AstraGlassServices *>(context)->renderGlassControl(); }
+void enterGlassControl(void *context) { static_cast<AstraGlassServices *>(context)->enterGlassControl(); }
+void exitGlassControl(void *context) {
+    auto *s=static_cast<AstraGlassServices *>(context);
+    s->cancelGlassForget(); s->exitGlassControl();
+}
+bool glassControlClick(void *context,unsigned char keyIndex) { return static_cast<AstraGlassServices *>(context)->glassControlClick(keyIndex); }
+const char *forgetGlass(void *context) { return static_cast<AstraGlassServices *>(context)->forgetGlassPairing(); }
+
 void renderCameraStatus(void *context) {
     static_cast<AstraGlassServices *>(context)->renderCameraStatus();
 }
@@ -159,6 +168,10 @@ void renderMicrophone(void *context) {
 
 void renderInputTest(void *context) {
     static_cast<AstraGlassServices *>(context)->renderInputTest();
+}
+
+void renderLoRaUnavailable(void *context) {
+    static_cast<AstraGlassServices *>(context)->renderLoRaUnavailable();
 }
 
 void renderLoRaReceive(void *context) {
@@ -463,6 +476,11 @@ AstraPortPages buildFeaturePages(AstraGlassServices *services,
                                                    enterWifiScan));
     pages.networkPage->addItem(new AstraStatusPage(TextId::TimeNtp, services, renderTime));
 
+    auto *glassControl=new AstraStatusPage(TextId::GlassControl,services,renderGlassControl,enterGlassControl,exitGlassControl);
+    glassControl->setClickCallback(glassControlClick,services);
+    // 状态页短按确认/停止，长 TOUCH 执行唯一子动作，二次确认解绑。
+    glassControl->addItem(localizedAction(TextId::GlassForget,services,services,forgetGlass));
+    pages.gamePage->addItem(glassControl);
     if (dinoJump != nullptr) {
         pages.gamePage->addItem(localizedAction(TextId::DinoJump,
                                                 services,

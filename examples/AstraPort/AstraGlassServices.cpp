@@ -11,6 +11,7 @@
 #include <driver/rtc_io.h>
 #include <esp_sntp.h>
 #include <esp_sleep.h>
+#include <esp_wifi.h>
 
 #include "fonts/astra_fonts.h"
 
@@ -182,33 +183,23 @@ AstraGlassServices::AstraGlassServices(LilyGo_Glass &glass, AstraGlassHal &hal)
       hal_(hal),
       cameraPipeline_(glass.isCameraDetected()),
       cameraWebServer_(cameraPipeline_),
-      gesture3D_(cameraPipeline_, glass),
-      radioModule_(new Module(LORA_CS, LORA_IRQ, LORA_RST, LORA_BUSY)),
-      radio_(radioModule_) {
+      gesture3D_(cameraPipeline_, glass) {
 }
 
 AstraGlassServices::~AstraGlassServices() {
     exitGesture3D();
     stopLoRaTransmit();
+    stopLoRaReceive();
+    if (activeRadioService_ == this) {
+        radio_.clearDio1Action();
+        activeRadioService_ = nullptr;
+    }
     cameraWebServer_.stop();
-    delete radioModule_;
-    radioModule_ = nullptr;
 }
 
 void AstraGlassServices::begin() {
     loadPreferences();
-
-    activeRadioService_ = this;
-    radio_.setDio1Action(radioEventThunk);
-    radioState_ = radio_.begin();
-    radioReady_ = radioState_ == RADIOLIB_ERR_NONE;
-    if (radioReady_) {
-        if (configureRadio()) {
-            radio_.sleep(true);
-        } else {
-            radioReady_ = false;
-        }
-    }
+    initLoRa();
 
     if (wifiEnabled_) {
         startWifi();
@@ -222,7 +213,91 @@ void AstraGlassServices::begin() {
     radioPlayer_.setPlaybackEnabled(false);
 }
 
+void AstraGlassServices::initLoRa() {
+    // RadioLib retries a missing SX1262 ten times and each probe can wait one
+    // second for BUSY.  That is useful for a wiring problem, but it makes the
+    // no-LoRa hardware appear to hang after the intro animation.  A direct
+    // version-register probe has no retry delay, so only a detected chip is
+    // handed to RadioLib for the complete initialization sequence.
+    if (!detectLoRaChip()) {
+        radioState_ = RADIOLIB_ERR_CHIP_NOT_FOUND;
+        loRaAvailability_ = LoRaAvailability::NotConnected;
+        Serial.println("LoRa: SX1262 not detected (fast probe)");
+        return;
+    }
+
+    radioState_ = radio_.begin();
+    if (radioState_ == RADIOLIB_ERR_NONE) radioState_ = configureRadio();
+    if (radioState_ == RADIOLIB_ERR_NONE) radioState_ = radio_.sleep(true);
+    if (radioState_ != RADIOLIB_ERR_NONE) {
+        loRaAvailability_ = LoRaAvailability::InitFailed;
+        Serial.printf("LoRa: initialization failed (%d)\n", radioState_);
+        return;
+    }
+
+    activeRadioService_ = this;
+    radio_.setDio1Action(radioEventThunk);
+    loRaAvailability_ = LoRaAvailability::Ready;
+}
+
+bool AstraGlassServices::detectLoRaChip() const {
+    constexpr std::uint8_t kReadRegister = 0x1D;
+    constexpr std::uint16_t kVersionRegister = 0x0320;
+    constexpr std::size_t kVersionLength = 6;
+    constexpr char kSx126xVersion[] = "SX1261";
+
+    pinMode(LORA_RST, OUTPUT);
+    digitalWrite(LORA_RST, HIGH);
+    pinMode(LORA_CS, OUTPUT);
+    digitalWrite(LORA_CS, HIGH);
+    pinMode(LORA_BUSY, INPUT);
+
+    // SX1262 reports "SX1261" in this register (see RadioLib's chip check).
+    // Read it directly so an unpopulated module cannot enter RadioLib's
+    // ten-attempt, one-second-per-attempt detection loop.
+    digitalWrite(LORA_RST, LOW);
+    delay(1);
+    digitalWrite(LORA_RST, HIGH);
+    delay(5);
+
+    std::uint8_t version[kVersionLength] = {};
+    SPI.beginTransaction(SPISettings(2000000, MSBFIRST, SPI_MODE0));
+    digitalWrite(LORA_CS, LOW);
+    SPI.transfer(kReadRegister);
+    SPI.transfer(static_cast<std::uint8_t>(kVersionRegister >> 8));
+    SPI.transfer(static_cast<std::uint8_t>(kVersionRegister & 0xFF));
+    SPI.transfer(0); // SX126x status byte
+    for (std::size_t i = 0; i < kVersionLength; ++i) {
+        version[i] = SPI.transfer(0);
+    }
+    digitalWrite(LORA_CS, HIGH);
+    SPI.endTransaction();
+
+    return std::memcmp(version, kSx126xVersion, kVersionLength) == 0;
+}
+
+bool AstraGlassServices::loRaReady() const {
+    return loRaAvailability_ == LoRaAvailability::Ready;
+}
+
+astra_language::TextId AstraGlassServices::loRaStatus() const {
+    using Id = astra_language::TextId;
+    if (loRaReady()) return Id::LoRaOk;
+    return loRaAvailability_ == LoRaAvailability::InitFailed ? Id::LoRaFail
+                                                            : Id::LoRaNotConnected;
+}
+
 void AstraGlassServices::update() {
+    if(glassPageActive_) {
+        glassLink_.heartbeat();
+        // 按下即停，不等约一秒的导航长按判定。
+        if(digitalRead(BOARD_BOOT_PIN)==LOW || digitalRead(BOARD_TOUCH_BUTTON)==HIGH)
+            glassLink_.stop();
+    }
+    if(glassRadioHeld_ && !glassPageActive_ && !glassLink_.busy()) {
+        glassRadioHeld_=false;
+        if(wifiEnabled_) startWifi(); else stopWifi();
+    }
     updateBootForceShutdown();
     updateWifi();
     updateGesture3D();
@@ -272,6 +347,7 @@ const char *AstraGlassServices::takeShutdownNotice() {
 }
 
 void AstraGlassServices::startWifi() {
+    if(glassRadioHeld_) return;
     if (!wifiEnabled_) {
         return;
     }
@@ -285,6 +361,7 @@ void AstraGlassServices::startWifi() {
     WiFi.setAutoReconnect(false);
     WiFi.disconnect(false, false);
     WiFi.begin(credential.ssid, credential.password);
+    wifiConnectedLogged_ = false;
     Serial.printf("WiFi: trying network %u/%u (%s)\n",
                   static_cast<unsigned>(wifiNetworkIndex_ + 1),
                   static_cast<unsigned>(kWifiCredentialCount),
@@ -295,14 +372,17 @@ void AstraGlassServices::startWifi() {
 }
 
 void AstraGlassServices::stopWifi() {
+    if(glassRadioHeld_) { glassLink_.close(); return; }
     cameraWebServer_.stop();
     WiFi.disconnect(true);
     WiFi.mode(WIFI_OFF);
     wifiConfigured_ = false;
+    wifiConnectedLogged_ = false;
     wifiNetworkIndex_ = 0;
 }
 
 void AstraGlassServices::updateWifi() {
+    if(glassRadioHeld_) return;
     if (!wifiEnabled_) {
         if (wifiConfigured_ || cameraWebServer_.isRunning()) {
             stopWifi();
@@ -315,6 +395,15 @@ void AstraGlassServices::updateWifi() {
     }
 
     if (WiFi.status() == WL_CONNECTED) {
+        if (!wifiConnectedLogged_) {
+            const String ip = WiFi.localIP().toString();
+            const String ssid = WiFi.SSID();
+            Serial.printf("WiFi: connected SSID=%s IP=%s RSSI=%d dBm\n",
+                          ssid.length() > 0 ? ssid.c_str() : currentWifiSsid(),
+                          ip.c_str(),
+                          WiFi.RSSI());
+            wifiConnectedLogged_ = true;
+        }
         if (gesturePageActive_ || !cameraStreamPageActive_) {
             if (cameraWebServer_.isRunning()) {
                 cameraWebServer_.stop();
@@ -332,6 +421,8 @@ void AstraGlassServices::updateWifi() {
     if (cameraWebServer_.isRunning()) {
         cameraWebServer_.stop();
     }
+
+    wifiConnectedLogged_ = false;
 
     // ESP-DL needs the same internal heap that the S3 PHY wakeup path uses.
     // Defer reconnects while either gesture page owns the camera/model memory.
@@ -356,7 +447,7 @@ const char *AstraGlassServices::currentWifiSsid() const {
 }
 
 void AstraGlassServices::updateGesture3D() {
-    const bool gestureRequested = gesturePageActive_ || gestureControlMode_;
+    const bool gestureRequested = gesturePageActive_ || gestureControlMode_ || glassPageActive_;
     if (cameraStreamPageActive_ || !gestureRequested) {
         if (gesture3D_.isActive()) {
             gesture3D_.stop();
@@ -378,6 +469,12 @@ void AstraGlassServices::updateGesture3D() {
     }
     gesture3D_.update();
 
+    if(glassPageActive_) {
+        AstraGestureDigit digit=astra_gesture::Digit::None;
+        std::uint32_t at=0;
+        if(gesture3D_.takeObservation(digit,at)) glassLink_.observe(static_cast<uint8_t>(digit),at);
+        return;
+    }
     if (gestureControlMode_) {
         AstraGestureDigit digit = astra_gesture::Digit::None;
         if (gesture3D_.takeNewDigit(digit)) {
@@ -676,25 +773,18 @@ bool AstraGlassServices::startGesture3D() {
     return false;
 }
 
-bool AstraGlassServices::configureRadio() {
-    if (!radioReady_) return false;
-
-    radio_.standby();
-    if (radio_.setFrequency(loraSettings_.frequency) != RADIOLIB_ERR_NONE) return false;
-    if (radio_.setBandwidth(loraSettings_.bandwidth) != RADIOLIB_ERR_NONE) return false;
-    if (radio_.setSpreadingFactor(loraSettings_.spreadingFactor) != RADIOLIB_ERR_NONE) {
-        return false;
-    }
-    if (radio_.setCodingRate(loraSettings_.codingRate) != RADIOLIB_ERR_NONE) return false;
-    if (radio_.setSyncWord(loraSettings_.syncWord) != RADIOLIB_ERR_NONE) return false;
-    if (radio_.setOutputPower(loraSettings_.txPower) != RADIOLIB_ERR_NONE) return false;
-    if (radio_.setCurrentLimit(140) != RADIOLIB_ERR_NONE) return false;
-    if (radio_.setPreambleLength(loraSettings_.preambleLength) != RADIOLIB_ERR_NONE) {
-        return false;
-    }
-    radio_.setCRC(false);
-    radio_.setDio1Action(radioEventThunk);
-    return true;
+int AstraGlassServices::configureRadio() {
+    int state = radio_.standby();
+    if (state == RADIOLIB_ERR_NONE) state = radio_.setFrequency(loraSettings_.frequency);
+    if (state == RADIOLIB_ERR_NONE) state = radio_.setBandwidth(loraSettings_.bandwidth);
+    if (state == RADIOLIB_ERR_NONE) state = radio_.setSpreadingFactor(loraSettings_.spreadingFactor);
+    if (state == RADIOLIB_ERR_NONE) state = radio_.setCodingRate(loraSettings_.codingRate);
+    if (state == RADIOLIB_ERR_NONE) state = radio_.setSyncWord(loraSettings_.syncWord);
+    if (state == RADIOLIB_ERR_NONE) state = radio_.setOutputPower(loraSettings_.txPower);
+    if (state == RADIOLIB_ERR_NONE) state = radio_.setCurrentLimit(140);
+    if (state == RADIOLIB_ERR_NONE) state = radio_.setPreambleLength(loraSettings_.preambleLength);
+    if (state == RADIOLIB_ERR_NONE) state = radio_.setCRC(false);
+    return state;
 }
 
 void AstraGlassServices::radioEventThunk() {
@@ -743,7 +833,12 @@ void AstraGlassServices::playRtttl(const char *rtttl) {
     stopMicrophone();
     if (glass_.i2sRtttl->isRunning()) glass_.i2sRtttl->stop();
     if (glass_.rtttlFile->open(rtttl, std::strlen(rtttl))) {
-        glass_.i2sRtttl->begin(glass_.rtttlFile, glass_.audioOut);
+        // Match the ES8311 startup rate; the RTTTL generator defaults to
+        // 22050 Hz and would otherwise reconfigure the codec on first use.
+        glass_.i2sRtttl->SetRate(44100);
+        if (!glass_.i2sRtttl->begin(glass_.rtttlFile, glass_.audioOut)) {
+            glass_.rtttlFile->close();
+        }
     }
 }
 
@@ -854,13 +949,12 @@ void AstraGlassServices::pollLoRaTransmit() {
     startLoRaTransmitPacket();
 }
 
+
 void AstraGlassServices::startLoRaTransmit() {
-    if (!radioReady_ || transmitActive_) return;
+    if (!loRaReady() || transmitActive_) return;
     if (receiveActive_) stopLoRaReceive();
-    if (!configureRadio()) {
-        radioState_ = RADIOLIB_ERR_UNKNOWN;
-        return;
-    }
+    radioState_ = configureRadio();
+    if (radioState_ != RADIOLIB_ERR_NONE) return;
 
     transmitActive_ = true;
     transmitInFlight_ = false;
@@ -880,14 +974,11 @@ void AstraGlassServices::stopLoRaTransmit() {
 }
 
 void AstraGlassServices::startLoRaReceive() {
-    if (!radioReady_ || receiveActive_) return;
+    if (!loRaReady() || receiveActive_) return;
     if (transmitActive_ || transmitInFlight_) stopLoRaTransmit();
-    receiveActive_ = false;
     radioEvent_ = false;
-    if (!configureRadio()) {
-        radioState_ = RADIOLIB_ERR_UNKNOWN;
-        return;
-    }
+    radioState_ = configureRadio();
+    if (radioState_ != RADIOLIB_ERR_NONE) return;
     radioState_ = radio_.startReceive();
     receiveActive_ = radioState_ == RADIOLIB_ERR_NONE;
 }
@@ -901,6 +992,7 @@ void AstraGlassServices::stopLoRaReceive() {
 }
 
 void AstraGlassServices::scanWifiNow() {
+    if(glassRadioHeld_) return;
     scanCount_ = 0;
     const int networkCount = WiFi.scanNetworks(false, true);
     if (networkCount <= 0) {
@@ -918,6 +1010,11 @@ void AstraGlassServices::scanWifiNow() {
 }
 
 const char *AstraGlassServices::speakerTest() {
+    // The speaker and microphone share I2S_NUM_1.  Stop every other owner
+    // before starting the synchronous test tone.
+    radioPlayer_.setPlaybackEnabled(false);
+    stopMicrophone();
+    stopRtttl();
     glass_.tone();
     return text(astra_language::TextId::SpeakerTestDone);
 }
@@ -946,6 +1043,7 @@ const char *AstraGlassServices::setBrightnessLevel(std::uint8_t brightness) {
 }
 
 const char *AstraGlassServices::sleepNow() {
+    if(glassRadioHeld_) { glassLink_.close(); return text(astra_language::TextId::GlassExitFirst); }
     rtc_gpio_pullup_en(GPIO_NUM_1);
     rtc_gpio_pulldown_dis(GPIO_NUM_1);
     esp_sleep_enable_ext0_wakeup(GPIO_NUM_1, 1);
@@ -955,6 +1053,7 @@ const char *AstraGlassServices::sleepNow() {
 }
 
 const char *AstraGlassServices::shutdownNow() {
+    glassLink_.close();
     if (glass_.ppm.isVbusIn()) {
         Serial.println("Power off blocked: USB/VBUS is connected");
         return text(astra_language::TextId::ShutdownBlockedUsb);
@@ -1147,7 +1246,7 @@ void AstraGlassServices::renderGestureControlStatus() {
 }
 
 void AstraGlassServices::renderGesture3D() {
-    if (screenTestActive_ || gestureControlMode_ || !gesture3D_.isActive()) {
+    if (screenTestActive_ || gestureControlMode_ || glassPageActive_ || !gesture3D_.isActive()) {
         return;
     }
     gesture3D_.render();
@@ -1179,13 +1278,17 @@ void AstraGlassServices::renderInputTest() {
     drawLine(text(astra_language::TextId::Gpio0Gpio1), 56);
 }
 
+void AstraGlassServices::renderLoRaUnavailable() {
+    drawHeader(text(astra_language::TextId::LoRa));
+    drawCentered(text(loRaStatus()), 36);
+}
+
 void AstraGlassServices::renderLoRaTransmit() {
-    drawHeader(text(astra_language::TextId::ContinuousTransmit));
-    if (!radioReady_) {
-        drawLine(text(astra_language::TextId::RadioOffline), 25);
+    if (!loRaReady()) {
+        renderLoRaUnavailable();
         return;
     }
-
+    drawHeader(text(astra_language::TextId::ContinuousTransmit));
     drawLine(text(transmitActive_ ? astra_language::TextId::LoRaTransmitActive
                                   : astra_language::TextId::LoRaTransmitStopped),
              20);
@@ -1198,11 +1301,11 @@ void AstraGlassServices::renderLoRaTransmit() {
 }
 
 void AstraGlassServices::renderLoRaReceive() {
-    drawHeader(text(astra_language::TextId::ReceiveMonitor));
-    if (!radioReady_) {
-        drawLine(text(astra_language::TextId::RadioOffline), 25);
+    if (!loRaReady()) {
+        renderLoRaUnavailable();
         return;
     }
+    drawHeader(text(astra_language::TextId::ReceiveMonitor));
     drawLine(text(receiveActive_ ? astra_language::TextId::RadioListening
                                  : astra_language::TextId::RadioStopped),
              19);
@@ -1213,6 +1316,10 @@ void AstraGlassServices::renderLoRaReceive() {
 }
 
 void AstraGlassServices::renderLoRaParameters() {
+    if (!loRaReady()) {
+        renderLoRaUnavailable();
+        return;
+    }
     drawHeader(text(astra_language::TextId::LoRaParameters));
     char line[32] = {};
     std::snprintf(line, sizeof(line), "F:%.1f BW:%.1f", loraSettings_.frequency,
@@ -1229,10 +1336,12 @@ void AstraGlassServices::renderLoRaParameters() {
 }
 
 void AstraGlassServices::renderWirelessStatus() {
+    if (!loRaReady()) {
+        renderLoRaUnavailable();
+        return;
+    }
     drawHeader(text(astra_language::TextId::WirelessStatus));
-    drawLine(text(radioReady_ ? astra_language::TextId::RadioReady
-                              : astra_language::TextId::RadioOffline),
-             24);
+    drawLine(text(astra_language::TextId::RadioReady), 24);
     drawLine(text(receiveActive_ ? astra_language::TextId::ModeReceive
                                  : astra_language::TextId::RadioStandby),
              40);
@@ -1306,10 +1415,69 @@ void AstraGlassServices::renderDiagnostics() {
     drawLine(text(microphoneReady_ ? astra_language::TextId::MicActive
                                    : astra_language::TextId::MicIdle),
              34);
-    drawLine(text(radioReady_ ? astra_language::TextId::LoRaOk
-                              : astra_language::TextId::LoRaFail),
-             48);
+    drawLine(text(loRaStatus()), 48);
     drawLine(text(WiFi.status() == WL_CONNECTED ? astra_language::TextId::WifiConnected
                                                 : astra_language::TextId::WifiOffline),
               62);
+}
+
+
+void AstraGlassServices::enterGlassControl() {
+    cameraWebServer_.stop(); cameraStreamPageActive_=false;
+    gestureControlMode_=gestureControlPageActive_=gesturePageActive_=false;
+    pendingGestureAction_=astra_gesture_control::Action::None;
+    radioPlayer_.setPlaybackEnabled(false);
+    gesture3D_.stop();
+    // ESP-NOW 搜索信道期间不保留路由器关联；退出恢复原来的 Wi-Fi 设置。
+    glassPageActive_=true; glassRadioHeld_=true;
+    glassLinkError_=WiFi.mode(WIFI_STA) ? ESP_OK : ESP_FAIL;
+    WiFi.setAutoReconnect(false); WiFi.disconnect(false,false); esp_wifi_scan_stop();
+    WiFi.setSleep(false);
+    if(glassLinkError_==ESP_OK) glassLinkError_=glassLink_.open();
+    if(gestureEnabled_) startGesture3D();
+}
+void AstraGlassServices::exitGlassControl() {
+    glassPageActive_=false; glassLink_.close(); gesture3D_.stop();
+}
+bool AstraGlassServices::glassControlClick(unsigned char keyIndex) {
+    if(!glassPageActive_) return false;
+    const auto s=glassLink_.snapshot();
+    if(keyIndex==0) { glassLink_.stop(); return true; }
+    if(glassLinkError_!=ESP_OK || !glassLink_.busy()) { glassLinkError_=glassLink_.open(); return true; }
+    if(s.link.phase==petlink::Phase::Confirm) glassLink_.confirm();
+    else if(!s.link.bound) glassLink_.pair();
+    else if(s.link.connected && !s.link.fault && gestureEnabled_) {
+        if(s.enabled) glassLink_.stop(); else glassLink_.enable();
+    }
+    return true;
+}
+const char *AstraGlassServices::forgetGlassPairing() {
+    glassLink_.stop();
+    const std::uint32_t now=millis();
+    if(!glassForgetPending_ || now-glassForgetAt_>5000) {
+        glassForgetPending_=true; glassForgetAt_=now;
+        return text(astra_language::TextId::GlassForgetConfirm);
+    }
+    glassForgetPending_=false; glassLink_.forget();
+    return text(astra_language::TextId::GlassForgetDone);
+}
+void AstraGlassServices::cancelGlassForget() { glassForgetPending_=false; }
+void AstraGlassServices::renderGlassControl() {
+    using Id=astra_language::TextId;
+    drawHeader(text(Id::GlassControl));
+    const auto s=glassLink_.snapshot();
+    if(glassLinkError_!=ESP_OK || s.error!=ESP_OK) { drawLine(text(Id::GlassError),25); return; }
+    if(s.link.phase==petlink::Phase::Confirm) {
+        char code[24]; std::snprintf(code,sizeof(code),"%06lu",static_cast<unsigned long>(s.link.code));
+        drawCentered(code,28); drawLine(text(Id::GlassConfirm),45); return;
+    }
+    if(s.link.unpair==petlink::UnpairState::Failed) { drawLine(text(Id::GlassForgetFailed),25); return; }
+    if(s.link.unpair==petlink::UnpairState::LocalOnly) { drawLine(text(Id::GlassForgetLocal),25); return; }
+    if(s.link.unpair==petlink::UnpairState::Both || s.link.unpair==petlink::UnpairState::Peer) { drawLine(text(Id::GlassForgetDone),25); return; }
+    drawLine(text(!s.link.connected ? Id::GlassSearching : s.link.fault ? Id::GlassAllowCar : !gestureEnabled_ ? Id::EnableGestureFirst : s.enabled ? Id::GlassEnabled : Id::GlassStart),22);
+    drawLine(text(Id::GlassLegendOne),35); drawLine(text(Id::GlassLegendTwo),47);
+    if(s.gesture) {
+        const Id actions[]={Id::GlassStart,Id::GlassForward,Id::GlassBackward,Id::GlassLeft,Id::GlassRight,Id::GlassSpin};
+        drawLine(text(actions[s.gesture<=5 ? s.gesture : 0]),60);
+    } else drawLine(text(Id::GlassStopHint),60);
 }
